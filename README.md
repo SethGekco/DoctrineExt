@@ -32,40 +32,77 @@ Cooldown=900
 ; EOF guard — the engine drops the last INI line
 ```
 
-### Per AI difficulty
+### Per country, side and difficulty
 
-Every tag can also be written as `<Tag>.Easy=`, `<Tag>.Medium=` (or `<Tag>.Normal=`)
-or `<Tag>.Hard=`. That value replaces `<Tag>=` for AI houses of that difficulty only;
-`<Tag>=` stays the value for the other difficulties:
+Every tag can also be written with a country, a side, a difficulty, or a
+country or side followed by a difficulty on the end. Each AI house reads the
+most specific one the INI has, in this order (faction over difficulty):
+
+| | Key | For |
+|---|---|---|
+| 1 | `<Tag>.<Country>.<Difficulty>=` | that country's AIs of that difficulty |
+| 2 | `<Tag>.<Country>=` | that country's AIs |
+| 3 | `<Tag>.<Side>.<Difficulty>=` | that side's AIs of that difficulty |
+| 4 | `<Tag>.<Side>=` | that side's AIs |
+| 5 | `<Tag>.<Difficulty>=` | every AI of that difficulty |
+| 6 | `<Tag>=` | every AI |
 
 ```ini
-[Doctrine.Capture]
-Enable=yes
-Enable.Hard=no            ; Hard AIs don't capture; Easy and Normal do
-
-[Doctrine.CounterEngineer]
-DenySell.Types.Easy=none  ; Easy AIs never sell to deny a capture
+[Doctrine.General]
+RulePeriod=150
+RulePeriod.GDI=120              ; every country on the GDI side
+MaxTeamSize=12
+MaxTeamSize.Americans=14        ; Americans only, at every difficulty
+MaxTeamSize.Russians=10
+MaxTeamCost=10000
+MaxTeamCost.Easy=15000          ; Easy AIs of any side without their own MaxTeamCost
+GarrisonInfantry=yes
+GarrisonInfantry.Ants=no        ; the Ants side never garrisons, whatever the difficulty
+CrateChasers=CLEG,DRON,HTK,FV,CAOS
+CrateChasers.Easy=E1,GGI,E2,SHK,INIT,BRUTE
+CrateChasers.Ants.Easy=         ; Easy Ants AIs: empty = auto
 ```
 
-- Easy, Medium and Hard are the lobby's Easy AI, Medium AI and Hard AI
-  (`HouseClass::AIDifficulty` 2, 1, 0). `.Normal` is the engine's name for
-  Medium; if a tag has both, `.Normal` wins. The lobby's AI Modifier (Brutal,
-  Extreme ...) is a separate map option, not a difficulty.
-- Put the override right under its tag, so the section reads per difficulty:
+- A country is a house type's ID (`[Countries]`); a side is the `Side=` of that
+  country (`[Sides]`). Easy, Medium and Hard are the lobby's Easy AI, Medium AI
+  and Hard AI (`HouseClass::AIDifficulty` 2, 1, 0). `.Normal` is the engine's
+  name for Medium; if a tag has both, `.Normal` wins. The lobby's AI Modifier
+  (Brutal, Extreme ...) is a separate map option, not a difficulty.
+- The place comes before the difficulty: `Enable.Ants.Easy=`, never `Enable.Easy.Ants=`.
+- A side override beats a difficulty override, so `GarrisonInfantry.Hard=yes`
+  can't switch garrisoning back on for `GarrisonInfantry.Ants=no`. For Hard Ants
+  AIs, write `GarrisonInfantry.Ants.Hard=`.
+- Lists keep their three states at every level: empty = auto, a list =
+  exactly those, `none` = nothing.
+- Put an override right under its tag, so the section reads per AI:
 
   ```ini
   Predict.Intercept=yes       ; Medium and Hard AIs cut the engineer off
   Predict.Intercept.Easy=no   ; Easy AIs chase it
   ```
-- In `[Doctrine.Arsenal]` and `[Doctrine.Rules]`, `AntiAir.Hard=` overrides a
-  role or line for Hard AIs. A variant whose plain key doesn't exist adds the
-  entry for that difficulty only.
-- The same works inside each rule's own section (`When.Easy=`, `Scale.Hard=` …).
+- In `[Doctrine.Arsenal]` and `[Doctrine.Rules]`, `AntiAir.Ants=` overrides a
+  role or line for the Ants side. An override whose plain key doesn't exist
+  adds the entry for those AIs only (`Scout.Ants=` alone gives only the Ants a
+  Scout role).
+- The same works inside each rule's own section (`When.Easy=`, `Scale.Ants=` …).
 - Map-wide trackers read the plain tags, because every house shares them:
   the lane and death-zone heatmaps (`Lane*` / `DeathZone*` in
   `[Doctrine.General]`), the auto-arsenal grader (`AutoArsenalDepth`) and the
-  AITrigger gate (`AITriggerDelay`, `CrateChaserGateCount`).
-- Each override is logged once per game: `[DoctrineExt] Hard AI: [Doctrine.Capture] Enable.Hard=no`.
+  AITrigger gate (`AITriggerDelay`, `CrateChaserGateCount`). An override of one
+  of these is ignored, with a warning.
+- AIs whose overrides read the same share one set of tags, numbered in
+  `debug.log`. Each game logs which overrides are in use, each set's order
+  and the overrides it took, and which set each AI reads:
+
+  ```
+  [DoctrineExt] overrides in use: americans, ants.easy, easy, gdi
+  [DoctrineExt] AI settings #1: each tag reads <Tag>.Americans, <Tag>.GDI, <Tag>.Easy, then <Tag>
+  [DoctrineExt] AI settings #1: [Doctrine.General] MaxTeamSize.Americans=14 (overrides MaxTeamSize=)
+  [DoctrineExt] Americans#3 (country Americans, side GDI, Easy AI) reads AI settings #1
+  ```
+- A key nothing reads gets a `WARNING` line: a misspelt tag, a last part that
+  isn't a country, side or difficulty, difficulty before place, or an override
+  of a map-wide tag.
 
 ## Status
 

@@ -56,8 +56,8 @@ namespace
 		return pBld;
 	}
 
-	// An AI's shooter whose difficulty holds fire at this building: that difficulty's tags, else null. Not an
-	// engineer: its weapons (DefuseKit, the AI's VirtualScanner) aim it at buildings to capture, not to shoot.
+	// An AI's shooter whose set of tags holds fire at this building: that set, else null. Not an engineer: its
+	// weapons (DefuseKit, the AI's VirtualScanner) aim it at buildings to capture, not to shoot.
 	DoctrineConfig const* HoldsFire(TechnoClass* const pShooter, BuildingClass* const pBld)
 	{
 		auto const pOwner = pShooter->Owner;
@@ -69,7 +69,7 @@ namespace
 			if (pType && pType->Engineer)
 				return nullptr;
 		}
-		auto const& cfg = DoctrineConfig::For(pOwner);   // never parses: before the first parse, all defaults (off)
+		auto const& cfg = DoctrineConfig::Peek(pOwner);   // never parses (any thread): before TickHouse, the plain tags
 		if (!cfg.HoldFireEnable || cfg.HoldFireUnitsNone || cfg.HoldFireBuildingsNone)
 			return nullptr;
 		if (!cfg.HoldFireBuildings.empty() && !Listed(cfg.HoldFireBuildings, pBld->Type->ID))
@@ -177,9 +177,7 @@ void GarrisonFire::Sweep()
 
 	if (now % 1800 == 0)
 	{
-		bool const debug = DoctrineConfig::Instance.HoldFireDebug || DoctrineConfig::ByDifficulty[0].HoldFireDebug
-			|| DoctrineConfig::ByDifficulty[1].HoldFireDebug || DoctrineConfig::ByDifficulty[2].HoldFireDebug;
-		if (debug)
+		if (DoctrineConfig::Any(&DoctrineConfig::HoldFireDebug))
 			Debug::Log("[DoctrineExt] garrison-fire: last 1800 frames: sent in %d, dropped %d, dropped after a "
 				"failed entry %d\n", g_counts.SentIn, g_counts.Dropped, g_counts.Retried);
 		g_counts = Counts{};

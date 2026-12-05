@@ -729,7 +729,7 @@ public:
 	// CCINIClass::INI_Rules exists.
 	static void EnsureParsed();
 
-	// Forget parsed state (scenario change — game-mode INIs merge into the
+	// Forget parsed state and every house's set (scenario change — game-mode INIs merge into the
 	// rules INI, so each scenario re-parses).
 	static void Reset();
 
@@ -737,16 +737,28 @@ public:
 	// heatmaps, kills) and the once-per-scenario AITrigger remap/gate read this one.
 	static DoctrineConfig Instance;
 
-	// Per AI difficulty: every tag also reads as "<Tag>.Easy=", "<Tag>.Normal=" (or ".Medium=") or
-	// "<Tag>.Hard=" (e.g. [Doctrine.Capture] Enable.Hard=no), which overrides "<Tag>=" for AI houses
-	// of that difficulty only. Indexed by HouseClass::AIDifficulty, which runs backwards: 0 = Hard
-	// (the lobby's Hard AI), 1 = Normal (Medium AI), 2 = Easy.
-	static DoctrineConfig ByDifficulty[3];
+	// Every house reads the tags through its own overrides, most specific first (faction over
+	// difficulty):
+	//   <Tag>.<Country>.<Difficulty>=   <Tag>.<Country>=
+	//   <Tag>.<Side>.<Difficulty>=      <Tag>.<Side>=
+	//   <Tag>.<Difficulty>=             <Tag>=
+	// Country = the house's HouseType ID ([Countries]), side = its Side= ([Sides]), difficulty = the
+	// lobby's Easy / Medium (or Normal) / Hard AI. Houses whose overrides read the same share one set;
+	// a house with none reads Instance.
 
-	// The tags for the house being worked on: its difficulty's set inside a HouseScope, else
-	// Instance. Everything an AI decides for itself reads this.
+	// The tags for the house being worked on: its own set inside a HouseScope, else Instance.
+	// Everything an AI decides for itself reads this.
 	static DoctrineConfig const& Get() { return *Active; }
+	// pHouse's set, worked out (and parsed, the first time a set of overrides is needed) on first use.
+	// Game thread only.
 	static DoctrineConfig const& For(HouseClass* pHouse);
+	// pHouse's set if it's been worked out, else Instance; never parses. Safe on any thread (PerfExt's
+	// target-scan workers): TickHouse works every house out before its passes run.
+	static DoctrineConfig const& Peek(HouseClass* pHouse);
+	// Work out every house's set not worked out yet (TickHouse, before anything reads them).
+	static void PrepareHouses();
+	// Whether the tags as written or any house's set has this switch on (e.g. a pass's Debug=).
+	static bool Any(bool DoctrineConfig::* pSwitch);
 
 	// Makes Get() answer for pHouse until the scope ends (nests; restores the previous set).
 	class HouseScope

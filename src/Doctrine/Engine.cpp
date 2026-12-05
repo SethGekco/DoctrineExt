@@ -54,20 +54,22 @@ void Engine::TickHouse(HouseClass* pHouse)
 {
 	if (!DoctrineConfig::Instance.Parsed)
 		DoctrineConfig::EnsureParsed();
+	// Every house's own set of tags (its country, side and difficulty overrides), before anything reads them.
+	DoctrineConfig::PrepareHouses();
 	// Remap AITriggerType difficulty flags once, now that they're loaded.
 	AITriggerDifficulty::EnsureApplied();
 	// AITrigger gate: hold triggers off for AITriggerDelay frames so DoctrineExt
 	// gets a head start (no-op when the delay is 0).
 	AITriggerDifficulty::GateTick(Unsorted::CurrentFrame);
 	// Per-unit passes over every AI's units (once per frame however many houses tick; each reads the unit's
-	// owner's difficulty).
+	// owner's set).
 	Deploy::Sweep();
 	GarrisonFire::Sweep();
 
 	if (!pHouse)
 		return;
 
-	// From here on every tag reads as this house's difficulty sees it ("<Tag>.Hard=" etc.).
+	// From here on every tag reads as this house's set sees it ("<Tag>.Ants=", "<Tag>.Hard=" etc.).
 	DoctrineConfig::HouseScope const scope(pHouse);
 	auto const& cfg = DoctrineConfig::Get();
 	if (cfg.Rules.empty())

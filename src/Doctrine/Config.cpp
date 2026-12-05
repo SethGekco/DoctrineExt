@@ -14,17 +14,24 @@
 #include <CCINIClass.h>
 #include <GeneralDefinitions.h>
 #include <HouseClass.h>
+#include <HouseTypeClass.h>
+#include <SideClass.h>
 #include <Utilities/Debug.h>
 #include <Utilities/Macro.h>
 
+#include <atomic>
+#include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <initializer_list>
+#include <iterator>
+#include <map>
+#include <set>
 
 DoctrineConfig DoctrineConfig::Instance;
-DoctrineConfig DoctrineConfig::ByDifficulty[3];
 DoctrineConfig const* DoctrineConfig::Active = &DoctrineConfig::Instance;
 
 namespace
@@ -40,6 +47,13 @@ namespace
 		return *a == *b;
 	}
 
+	std::string Lower(std::string s)
+	{
+		for (auto& c : s)
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		return s;
+	}
+
 	// Which kDifficulty name a tag's last part is: {difficulty, name index}, or {-1, -1}.
 	std::pair<int, int> DifficultyName(const char* const tail)
 	{
@@ -50,8 +64,64 @@ namespace
 		return { -1, -1 };
 	}
 
-	// Echo parsed values to debug.log: on for the tags as written, off for the per-difficulty sets
-	// (those log only their overrides, from TagReader).
+	// The places an override can name: country IDs ([Countries]) and side IDs ([Sides]), lower-case ->
+	// as the rules spell them. A name that's both is the country's.
+	std::map<std::string, std::string> g_places;
+
+	// The override suffixes the INI uses anywhere a parse reads, lower-case ("ants", "americans.hard",
+	// "easy"). A house's chain keeps only these, so houses with no overrides of their own share a set.
+	std::set<std::string> g_used;
+
+	// What the parse of the tags as written read, per section (lower-case keys): the tags an override can
+	// override, and the sections the survey checks.
+	struct ReadSection { std::string Name; std::set<std::string> Keys; };
+	std::map<std::string, ReadSection> g_read;
+	bool g_recording = false;
+
+	// One set of tags per distinct chain of overrides; a deque keeps every set where it is while more are
+	// added, and the house table points into it.
+	struct HouseSet { int Number = 0; std::vector<std::string> Chain; DoctrineConfig Config; };
+	std::deque<HouseSet> g_sets;
+	std::map<std::string, HouseSet*> g_setByChain;
+	// Each house's set by HouseClass::ArrayIndex, once worked out. Written on the game thread, read by
+	// Peek on any thread: a set is fully parsed before its address is stored.
+	std::atomic<DoctrineConfig const*> g_byHouse[256];
+	std::map<int, DoctrineConfig const*> g_overflow;   // houses past the table (game thread only; Peek: Instance)
+	int g_prepared = 0;   // HouseClass::Array.Count when PrepareHouses last went over it
+
+	// A key's override suffix, if it has one, read from the end: an optional difficulty, then an optional
+	// place. "Enable.Ants.Easy" -> Base "Enable", Suffix "Ants.Easy". False for a plain key.
+	struct Override { std::string Base, Place, Suffix; int Difficulty = -1; };
+	bool SplitOverride(std::string const& key, Override& out)
+	{
+		out = Override{};
+		std::string rest = key;
+		auto dot = rest.rfind('.');
+		if (dot == std::string::npos)
+			return false;
+		std::string difficulty;
+		if (auto const [d, n] = DifficultyName(rest.c_str() + dot + 1); d >= 0)
+		{
+			out.Difficulty = d;
+			difficulty = kDifficulty[d][n];
+			rest.resize(dot);
+			dot = rest.rfind('.');
+		}
+		if (dot != std::string::npos)
+			if (auto const it = g_places.find(Lower(rest.substr(dot + 1))); it != g_places.end())
+			{
+				out.Place = it->second;
+				rest.resize(dot);
+			}
+		if (rest.empty() || (out.Difficulty < 0 && out.Place.empty()))
+			return false;
+		out.Base = rest;
+		out.Suffix = out.Place.empty() ? difficulty : difficulty.empty() ? out.Place : out.Place + "." + difficulty;
+		return true;
+	}
+
+	// Echo parsed values to debug.log: on for the tags as written, off for the house sets (those log only
+	// their overrides, from TagReader).
 	bool g_echo = true;
 	void Echo(const char* const pFormat, ...)
 	{
@@ -62,13 +132,14 @@ namespace
 		va_end(args);
 	}
 
-	// Reads the [Doctrine.*] tags for one AI difficulty: "<Key>.<Difficulty>" when the INI has it,
-	// else "<Key>" (difficulty -1 = the tags as written). Same calls as CCINIClass, so the parser
-	// reads through either.
+	// Reads the [Doctrine.*] tags through a chain of override suffixes, most specific first:
+	// "<Key>.<Suffix>" for the first suffix the INI has, else "<Key>" (no chain = the tags as written).
+	// Same calls as CCINIClass, so the parser reads through either.
 	class TagReader
 	{
 	public:
-		TagReader(CCINIClass* const pINI, int const difficulty) : INI(pINI), Difficulty(difficulty) { }
+		TagReader(CCINIClass* const pINI, std::vector<std::string> const* const pChain, int const number)
+			: INI(pINI), Chain(pChain), Number(number) { }
 
 		int ReadInteger(const char* s, const char* k, int def) { return INI->ReadInteger(s, Key(s, k), def); }
 		bool ReadBool(const char* s, const char* k, bool def) { return INI->ReadBool(s, Key(s, k), def); }
@@ -79,43 +150,54 @@ namespace
 		const char* GetKeyName(const char* s, int i) { return INI->GetKeyName(s, i); }
 		auto GetSection(const char* s) { return INI->GetSection(s); }
 
-		// A listed entry ([Doctrine.Arsenal] roles, [Doctrine.Rules] lines): a plain key is itself. A
-		// difficulty variant only stands in for a key the section lacks, and only for its own
-		// difficulty ("AntiAir.Hard=" alone adds a role for Hard AIs). False = skip this key.
+		// A listed entry ([Doctrine.Arsenal] roles, [Doctrine.Rules] lines): a plain key is itself. An
+		// override only stands in for an entry the section lacks, and only for the houses whose chain
+		// reaches it first ("AntiAir.Ants=" alone adds a role for the Ants side). False = skip this key.
 		bool EntryName(const char* s, const char* k, std::string& out)
 		{
 			out = k;
-			auto const dot = out.rfind('.');
-			if (dot == std::string::npos) return true;
-			auto const [d, n] = DifficultyName(out.c_str() + dot + 1);
-			if (d < 0) return true;
-			if (d != Difficulty) return false;
-			out.resize(dot);
-			if (n > 0 && INI->Exists(s, (out + "." + kDifficulty[d][0]).c_str())) return false;
-			return !INI->Exists(s, out.c_str());
+			Override o;
+			if (!SplitOverride(out, o))
+				return true;
+			if (!Chain || INI->Exists(s, o.Base.c_str()))
+				return false;   // the plain entry is listed, and reads its override itself
+			for (auto const& suffix : *Chain)
+				if (INI->Exists(s, (o.Base + "." + suffix).c_str()))
+				{
+					if (!SameWord(suffix.c_str(), o.Suffix.c_str()))
+						return false;   // a more specific override of this house's lists it
+					out = o.Base;
+					return true;
+				}
+			return false;       // another house's
 		}
 
 	private:
 		const char* Key(const char* s, const char* k)
 		{
-			if (Difficulty < 0) return k;
-			for (auto const pName : kDifficulty[Difficulty])
+			if (g_recording)
 			{
-				if (!pName) continue;
-				std::snprintf(Variant, sizeof(Variant), "%s.%s", k, pName);
+				auto& section = g_read[Lower(s)];
+				section.Name = s;
+				section.Keys.insert(Lower(k));
+			}
+			if (!Chain) return k;
+			for (auto const& suffix : *Chain)
+			{
+				std::snprintf(Variant, sizeof(Variant), "%s.%s", k, suffix.c_str());
 				if (!INI->Exists(s, Variant)) continue;
 				char value[256] = { 0 };
 				INI->ReadString(s, Variant, "", value, sizeof(value));
-				Debug::Log("[DoctrineExt] %s AI: [%s] %s=%s (overrides %s=)\n", kDifficulty[Difficulty][0], s,
-					Variant, value, k);
+				Debug::Log("[DoctrineExt] AI settings #%d: [%s] %s=%s (overrides %s=)\n", Number, s, Variant, value, k);
 				return Variant;
 			}
 			return k;
 		}
 
 		CCINIClass* INI;
-		int Difficulty;
-		char Variant[160] = { 0 };
+		std::vector<std::string> const* Chain;
+		int Number;
+		char Variant[256] = { 0 };
 	};
 
 	// Split a comma-separated INI value into trimmed, non-empty tokens.
@@ -223,16 +305,146 @@ namespace
 void DoctrineConfig::Reset()
 {
 	Instance = DoctrineConfig{};
-	for (auto& c : ByDifficulty)
-		c = DoctrineConfig{};
+	for (auto& p : g_byHouse)
+		p.store(nullptr, std::memory_order_relaxed);
+	g_overflow.clear();
+	g_setByChain.clear();
+	g_sets.clear();
+	g_prepared = 0;
+	g_places.clear();
+	g_used.clear();
+	g_read.clear();
 	Active = &Instance;
+}
+
+static void Parse(DoctrineConfig& cfg, TagReader* pINI);
+
+// The suffixes pHouse reads its tags through, most specific first, keeping only ones the INI uses.
+static std::vector<std::string> ChainFor(HouseClass* const pHouse, const char*& pSide)
+{
+	std::vector<const char*> places;
+	pSide = "?";
+	if (auto const pType = pHouse->Type)
+	{
+		places.push_back(pType->ID);
+		auto const side = pType->SideIndex;
+		if (side >= 0 && side < SideClass::Array.Count)
+			if (auto const p = SideClass::Array.GetItem(side))
+			{
+				pSide = p->ID;
+				if (!SameWord(p->ID, pType->ID))
+					places.push_back(p->ID);
+			}
+	}
+	auto const d = static_cast<unsigned>(pHouse->AIDifficulty);
+	std::vector<std::string> chain;
+	auto const add = [&chain](std::string suffix)
+	{
+		if (g_used.count(Lower(suffix)))
+			chain.push_back(std::move(suffix));
+	};
+	for (auto const pPlace : places)
+	{
+		if (d < 3)
+			for (auto const pName : kDifficulty[d])
+				if (pName) add(std::string(pPlace) + "." + pName);
+		add(pPlace);
+	}
+	if (d < 3)
+		for (auto const pName : kDifficulty[d])
+			if (pName) add(pName);
+	return chain;
 }
 
 DoctrineConfig const& DoctrineConfig::For(HouseClass* const pHouse)
 {
-	if (!pHouse) return Instance;
-	auto const d = static_cast<unsigned>(pHouse->AIDifficulty);
-	return d < 3 && ByDifficulty[d].Parsed ? ByDifficulty[d] : Instance;
+	if (!pHouse || !Instance.Parsed)
+		return Instance;
+	auto const index = pHouse->ArrayIndex;
+	bool const cached = index >= 0 && index < static_cast<int>(std::size(g_byHouse));
+	if (cached)
+	{
+		if (auto const p = g_byHouse[index].load(std::memory_order_acquire))
+			return *p;
+	}
+	else if (auto const it = g_overflow.find(index); it != g_overflow.end())
+		return *it->second;
+
+	const char* pSide = "?";
+	auto chain = ChainFor(pHouse, pSide);
+	DoctrineConfig const* pSet = &Instance;
+	int number = 0;
+	if (!chain.empty())
+	{
+		std::string key;
+		for (auto const& s : chain)
+			key += Lower(s) + "|";
+		auto it = g_setByChain.find(key);
+		if (it == g_setByChain.end())
+		{
+			auto& fresh = g_sets.emplace_back();
+			fresh.Number = static_cast<int>(g_sets.size());
+			fresh.Chain = std::move(chain);
+			fresh.Config.Parsed = true;
+			std::string list;
+			for (auto const& s : fresh.Chain)
+				list += "<Tag>." + s + ", ";
+			Debug::Log("[DoctrineExt] AI settings #%d: each tag reads %sthen <Tag>\n", fresh.Number, list.c_str());
+			g_echo = false;
+			TagReader reader(CCINIClass::INI_Rules, &fresh.Chain, fresh.Number);
+			Parse(fresh.Config, &reader);
+			g_echo = true;
+			it = g_setByChain.emplace(key, &fresh).first;
+		}
+		pSet = &it->second->Config;
+		number = it->second->Number;
+	}
+
+	if (!pHouse->IsNeutral() && !pHouse->IsObserver() && !pHouse->IsControlledByHuman())
+	{
+		auto const d = static_cast<unsigned>(pHouse->AIDifficulty);
+		char settings[48] = "the tags as written";
+		if (number)
+			std::snprintf(settings, sizeof(settings), "AI settings #%d", number);
+		Debug::Log("[DoctrineExt] %s#%d (country %s, side %s, %s AI) reads %s\n", pHouse->get_ID(), index,
+			pHouse->Type ? pHouse->Type->ID : "?", pSide, d < 3 ? kDifficulty[d][d == 1 ? 1 : 0] : "?", settings);
+	}
+	if (cached)
+		g_byHouse[index].store(pSet, std::memory_order_release);
+	else
+		g_overflow[index] = pSet;
+	return *pSet;
+}
+
+DoctrineConfig const& DoctrineConfig::Peek(HouseClass* const pHouse)
+{
+	if (!pHouse)
+		return Instance;
+	auto const index = pHouse->ArrayIndex;
+	if (index >= 0 && index < static_cast<int>(std::size(g_byHouse)))
+		if (auto const p = g_byHouse[index].load(std::memory_order_acquire))
+			return *p;
+	return Instance;
+}
+
+void DoctrineConfig::PrepareHouses()
+{
+	if (!Instance.Parsed || HouseClass::Array.Count == g_prepared)
+		return;
+	for (int i = 0; i < HouseClass::Array.Count; ++i)
+		if (auto const pHouse = HouseClass::Array.GetItem(i))
+			For(pHouse);
+	g_prepared = HouseClass::Array.Count;
+}
+
+bool DoctrineConfig::Any(bool DoctrineConfig::* const pSwitch)
+{
+	if (Instance.*pSwitch)
+		return true;
+	for (auto const& s : g_sets)
+		if (s.Config.*pSwitch)
+			return true;
+	return false;
 }
 
 DoctrineConfig::HouseScope::HouseScope(HouseClass* const pHouse) : Prev(Active)
@@ -320,8 +532,8 @@ static void Parse(DoctrineConfig& cfg, TagReader* const pINI)
 		if (tier.Count < 1) tier.Count = 1;
 		cfg.BudgetTiers.push_back(tier);
 	}
-	cfg.BudgetEnable = !cfg.BudgetTiers.empty()
-		&& pINI->ReadBool("Doctrine.Budget", "Enable", true);
+	bool const budgetEnable = pINI->ReadBool("Doctrine.Budget", "Enable", true);   // read either way (the survey)
+	cfg.BudgetEnable = !cfg.BudgetTiers.empty() && budgetEnable;
 	cfg.BudgetInterval = pINI->ReadInteger("Doctrine.Budget", "Interval", cfg.BudgetInterval);
 	if (cfg.BudgetEnable)
 		Echo("[DoctrineExt] [Doctrine.Budget]: %d priority tier(s), interval=%d.\n",
@@ -905,6 +1117,156 @@ static void Parse(DoctrineConfig& cfg, TagReader* const pINI)
 		cfg.Arsenal.size(), cfg.Rules.size());
 }
 
+namespace
+{
+	// The keys Parse reads in each rule's own section.
+	const char* const kRuleKeys[] = { "When", "Respond", "Mission", "Target", "Scale", "Cooldown", "Priority",
+		"Period" };
+
+	// Tags only the tags as written are read for: the lane and death-zone heatmaps, the auto-arsenal
+	// grader and the AITrigger gate are shared by every house.
+	const char* const kMapWide[] = { "LaneBucket", "LaneSampleInterval", "LaneDecayShift", "LaneBumpWeight",
+		"LaneRadius", "LaneMinStrength", "DeathZoneBucket", "DeathZoneDecayInterval", "DeathZoneDecayShift",
+		"DeathZoneBumpWeight", "DeathZoneRadius", "DeathZoneMinStrength", "AutoArsenalDepth", "AITriggerDelay",
+		"CrateChaserGateCount" };
+
+	bool MapWide(std::string const& section, std::string const& key)
+	{
+		if (!SameWord(section.c_str(), "Doctrine.General"))
+			return false;
+		for (auto const pKey : kMapWide)
+			if (SameWord(key.c_str(), pKey)) return true;
+		return false;
+	}
+
+	// [Doctrine.Budget] reads PriorityBuildings[n] up to the first gap, and .Reserve[n] / .Count[n] only for
+	// a tier it found; any n is still one of its tags.
+	bool BudgetTag(std::string const& section, std::string const& key)
+	{
+		if (!SameWord(section.c_str(), "Doctrine.Budget"))
+			return false;
+		for (auto const pStem : { "prioritybuildings[", "prioritybuildings.reserve[", "prioritybuildings.count[" })
+		{
+			auto const stem = std::strlen(pStem);
+			auto const k = Lower(key);
+			if (k.size() > stem + 1 && k.compare(0, stem, pStem) == 0 && k.back() == ']'
+				&& k.find_first_not_of("0123456789", stem) == k.size() - 1)
+				return true;
+		}
+		return false;
+	}
+
+	// The countries ([Countries] values) and sides ([Sides] keys) an override can name, and the engine's
+	// own lists when they're loaded.
+	void ReadPlaces(CCINIClass* const pINI)
+	{
+		std::map<std::string, std::string> countries, sides;
+		auto const add = [](std::map<std::string, std::string>& to, const char* const pName)
+		{
+			if (pName && *pName)
+				to.emplace(Lower(pName), pName);
+		};
+		char buf[64];
+		for (int i = 0, n = pINI->GetKeyCount("Countries"); i < n; ++i)
+			if (auto const pKey = pINI->GetKeyName("Countries", i))
+				if (pINI->ReadString("Countries", pKey, "", buf, sizeof(buf)) > 0)
+					add(countries, buf);
+		for (auto const pType : HouseTypeClass::Array)
+			if (pType) add(countries, pType->ID);
+		for (int i = 0, n = pINI->GetKeyCount("Sides"); i < n; ++i)
+			add(sides, pINI->GetKeyName("Sides", i));
+		for (auto const pSide : SideClass::Array)
+			if (pSide) add(sides, pSide->ID);
+
+		g_places = countries;
+		for (auto const& [lower, name] : sides)
+			if (!g_places.emplace(lower, name).second)
+				Debug::Log("[DoctrineExt] WARNING: side %s has a country's name: <Tag>.%s= means the country.\n",
+					name.c_str(), name.c_str());
+		for (auto const& [lower, name] : g_places)
+			if (DifficultyName(name.c_str()).first >= 0)
+				Debug::Log("[DoctrineExt] WARNING: %s is also a difficulty's name: <Tag>.%s= means the difficulty.\n",
+					name.c_str(), name.c_str());
+	}
+
+	void Warn(std::string const& section, const char* const pKey, const char* const pWhy)
+	{
+		Debug::Log("[DoctrineExt] WARNING: [%s] %s= %s\n", section.c_str(), pKey, pWhy);
+	}
+
+	// Every key in the sections a parse reads: note the override suffixes in use (g_used), and warn about
+	// keys nothing reads — a misspelt tag, a suffix that names no country, side or difficulty, place and
+	// difficulty the wrong way round, an override of a map-wide tag.
+	void Survey(CCINIClass* const pINI)
+	{
+		g_used.clear();
+		// The sections and keys to check: what the parse read, plus every rule section any house's
+		// [Doctrine.Rules] line names (an override's own rule is never read for the tags as written).
+		auto sections = g_read;
+		char buf[256];
+		for (int i = 0, n = pINI->GetKeyCount("Doctrine.Rules"); i < n; ++i)
+		{
+			auto const pKey = pINI->GetKeyName("Doctrine.Rules", i);
+			if (!pKey || pINI->ReadString("Doctrine.Rules", pKey, "", buf, sizeof(buf)) <= 0)
+				continue;
+			auto& section = sections[Lower(buf)];
+			section.Name = buf;
+			for (auto const pRuleKey : kRuleKeys)
+				section.Keys.insert(Lower(pRuleKey));
+		}
+
+		for (auto const& [lower, section] : sections)
+		{
+			bool const entries = lower == "doctrine.arsenal" || lower == "doctrine.rules";
+			auto const pName = section.Name.c_str();
+			for (int i = 0, n = pINI->GetKeyCount(pName); i < n; ++i)
+			{
+				auto const pKey = pINI->GetKeyName(pName, i);
+				if (!pKey || !*pKey)
+					continue;
+				std::string const key = pKey;
+				Override o;
+				bool const split = SplitOverride(key, o);
+				if (split)
+					g_used.insert(Lower(o.Suffix));   // in use whatever else is wrong with the key
+				if (entries)
+				{
+					if (!split && key.find('.') != std::string::npos)
+						Warn(section.Name, pKey, lower == "doctrine.arsenal"
+							? "doesn't end in a country, side or difficulty: read as a role of its own."
+							: "doesn't end in a country, side or difficulty: read as a line of its own.");
+					continue;
+				}
+				if (section.Keys.count(Lower(key)) || BudgetTag(section.Name, key))
+					continue;
+				if (split && (section.Keys.count(Lower(o.Base)) || BudgetTag(section.Name, o.Base)))
+				{
+					if (MapWide(section.Name, o.Base))
+						Warn(section.Name, pKey, "is ignored: that tag is map-wide (one value for every house).");
+					continue;
+				}
+				Override inner;
+				if (split && !o.Place.empty() && o.Difficulty < 0 && SplitOverride(o.Base, inner)
+					&& inner.Place.empty() && section.Keys.count(Lower(inner.Base)))
+					Warn(section.Name, pKey, "is never read: put the place before the difficulty "
+						"(<Tag>.<Place>.<Difficulty>=).");
+				else if (split)
+					Warn(section.Name, pKey, "is never read: the section has no such tag.");
+				else if (auto const dot = key.rfind('.'); dot != std::string::npos
+					&& section.Keys.count(Lower(key.substr(0, dot))))
+					Warn(section.Name, pKey, "is never read: its last part isn't a country, side or difficulty.");
+				else
+					Warn(section.Name, pKey, "is never read: the section has no such tag.");
+			}
+		}
+
+		std::string list;
+		for (auto const& s : g_used)
+			list += (list.empty() ? "" : ", ") + s;
+		Debug::Log("[DoctrineExt] overrides in use: %s\n", list.empty() ? "none" : list.c_str());
+	}
+}
+
 void DoctrineConfig::EnsureParsed()
 {
 	if (Instance.Parsed)
@@ -915,22 +1277,16 @@ void DoctrineConfig::EnsureParsed()
 		return;
 
 	Instance.Parsed = true;
+	ReadPlaces(pRules);
 	g_echo = true;
-	TagReader asWritten(pRules, -1);
+	g_read.clear();
+	g_recording = true;
+	TagReader asWritten(pRules, nullptr, 0);
 	Parse(Instance, &asWritten);
-
-	// One more set per AI difficulty: the same tags, each overridden by its "<Tag>.<Difficulty>=".
-	// Only the overrides are logged.
-	g_echo = false;
-	for (int d = 0; d < 3; ++d)
-	{
-		auto& c = ByDifficulty[d];
-		c = DoctrineConfig{};
-		c.Parsed = true;
-		TagReader variant(pRules, d);
-		Parse(c, &variant);
-	}
-	g_echo = true;
+	g_recording = false;
+	// Each house's own set is parsed when it's first needed (For / PrepareHouses), through the overrides
+	// the survey found in use.
+	Survey(pRules);
 	Active = &Instance;
 }
 

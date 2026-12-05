@@ -112,7 +112,7 @@ namespace
 		return i >= 0 && i < static_cast<int>(managed.size()) && managed[i] != 0;
 	}
 
-	// An AI's infantry, deploy doctrine on for its difficulty: that difficulty's tags, else null.
+	// An AI's infantry, deploy doctrine on in its owner's set of tags: that set, else null.
 	DoctrineConfig const* ConfigFor(InfantryClass* const pInf)
 	{
 		auto const pOwner = pInf->Owner;
@@ -393,10 +393,7 @@ void Deploy::Sweep()
 
 	if (now % 1800 == 0)
 	{
-		auto const& base = DoctrineConfig::Instance;
-		bool const debug = base.DeployDebug || DoctrineConfig::ByDifficulty[0].DeployDebug
-			|| DoctrineConfig::ByDifficulty[1].DeployDebug || DoctrineConfig::ByDifficulty[2].DeployDebug;
-		if (debug)
+		if (DoctrineConfig::Any(&DoctrineConfig::DeployDebug))
 			Debug::Log("[DoctrineExt] deploy: last 1800 frames: deployed closing on %d, in range %d, for aircraft %d; "
 				"stood up %d; hunting deployed kept %d, waited for aircraft %d, let stand %d\n", g_counts.Approach,
 				g_counts.InRange, g_counts.Air, g_counts.StoodUp, g_counts.Held, g_counts.AirWait, g_counts.LetStand);
